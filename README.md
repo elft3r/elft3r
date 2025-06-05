@@ -1,6 +1,6 @@
 ### Hi there, I'm Jochen 👋
 
-Cloud-Native Consultant [@56kcloud](https://56k.cloud) | [AWS Community Builder](https://aws.amazon.com/developer/community/community-builders/community-builders-directory/?cb-cards.sort-by=item.additionalFields.cbName&cb-cards.sort-order=asc&awsf.builder-category=*all&awsf.location=*all&awsf.year=*all&cb-cards.q=Jochen%2BZehnder&cb-cards.q_operator=AND) ☁️ | Mentor [@Coding-Coach](https://mentors.codingcoach.io/u/5d543b745d08e470cb2a3e71?name=Jochen+Zehnder) | Docker Community Leader 🐳
+Engineering Leader Public Cloud Services [@Inventx](https://www.inventx.ch/) | [AWS Community Builder](https://aws.amazon.com/developer/community/community-builders/community-builders-directory/?cb-cards.sort-by=item.additionalFields.cbName&cb-cards.sort-order=asc&awsf.builder-category=*all&awsf.location=*all&awsf.year=*all&cb-cards.q=Jochen%2BZehnder&cb-cards.q_operator=AND) ☁️ | Mentor [@Coding-Coach](https://mentors.codingcoach.io/u/5d543b745d08e470cb2a3e71?name=Jochen+Zehnder) | Docker Community Leader 🐳
 
 - 🔭 &nbsp; I’m helping companies on their journey to the Cloud
 - 🌱 &nbsp; I’m learning to better understand the dynamic of teams and
