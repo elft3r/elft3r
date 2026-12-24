@@ -1,0 +1,35 @@
+---
+# Shared check, called by my repositories that deploy on merge.
+# A squash merge copies the pull request's title and description into the commit. If that text
+# holds a skip marker, for example in release notes quoted by Dependabot, GitHub skips the
+# deploy without a word. This check fails instead, so the text can be fixed before the merge.
+# Callers use @main: a change here reaches all of them at once.
+name: Skip marker
+
+on: # yamllint disable-line rule:truthy
+  workflow_call:
+
+permissions: {}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Look for skip markers in the title and description
+        env:
+          # Untrusted text: only ever read through these variables.
+          TITLE: ${{ github.event.pull_request.title }}
+          BODY: ${{ github.event.pull_request.body }}
+        run: |
+          marker='\[(skip ci|ci skip|no ci|skip actions|actions skip)\]|^[[:space:]]*skip-checks:[[:space:]]*true'
+          title=$(grep -oiE ".{0,60}($marker)" <<< "$TITLE" || true)
+          body=$(grep -noiE ".{0,60}($marker)" <<< "$BODY" || true)
+          if [ -z "$title$body" ]; then
+            echo "No skip marker found."
+            exit 0
+          fi
+          [ -z "$title" ] || sed 's/^/Title: /' <<< "$title"
+          [ -z "$body" ] || sed -E 's/^([0-9]+):/Description, line \1: /' <<< "$body"
+          echo "::error title=Merging this would skip the deploy::Remove the skip marker from the pull request's title or description. The check then runs again by itself."
+          exit 1
