@@ -3,6 +3,7 @@
 # A squash merge copies the pull request's title and description into the commit. If that text
 # holds a skip marker, for example in release notes quoted by Dependabot, GitHub skips the
 # deploy without a word. This check fails instead, so the text can be fixed before the merge.
+# To merge anyway, put the label "allow-skip" on the pull request.
 # Callers use @main: a change here reaches all of them at once.
 name: Skip marker
 
@@ -21,6 +22,7 @@ jobs:
           # Untrusted text: only ever read through these variables.
           TITLE: ${{ github.event.pull_request.title }}
           BODY: ${{ github.event.pull_request.body }}
+          ALLOWED: ${{ contains(github.event.pull_request.labels.*.name, 'allow-skip') }}
         run: |
           marker='\[(skip ci|ci skip|no ci|skip actions|actions skip)\]|^[[:space:]]*skip-checks:[[:space:]]*true'
           title=$(grep -oiE ".{0,60}($marker)" <<< "$TITLE" || true)
@@ -31,5 +33,9 @@ jobs:
           fi
           [ -z "$title" ] || sed 's/^/Title: /' <<< "$title"
           [ -z "$body" ] || sed -E 's/^([0-9]+):/Description, line \1: /' <<< "$body"
-          echo "::error title=Merging this would skip the deploy::Remove the skip marker from the pull request's title or description. The check then runs again by itself."
+          if [ "$ALLOWED" = true ]; then
+            echo "::warning title=Merging this skips the deploy::Allowed by the label allow-skip."
+            exit 0
+          fi
+          echo "::error title=Merging this would skip the deploy::Remove the skip marker from the pull request's title or description, or add the label allow-skip to merge anyway. The check then runs again by itself."
           exit 1
