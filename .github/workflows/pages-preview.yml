@@ -2,7 +2,8 @@
 # Shared preview, called by my repositories that show pull requests on Cloudflare Pages.
 # The caller builds the site without secrets and uploads it as the artifact "site". This workflow
 # only downloads the finished files, so no code from the repository runs next to the Cloudflare token.
-# Each pull request gets pr-<number>.<host>. When it closes, its deployments go away.
+# Each pull request gets pr-<number>.<host>. When it closes, its deployments go away,
+# together with those that other closed pull requests left behind.
 # The caller must listen to "closed" too, call this workflow even though its build is skipped then,
 # and grant "pull-requests: write" and "deployments: write". The Cloudflare project must exist.
 # Dependabot pull requests need both secrets as Dependabot secrets. Forks get no preview.
@@ -108,6 +109,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       deployments: write # marks the GitHub deployments as inactive
+      pull-requests: read # tells which other pull requests are closed
     steps:
       - name: Delete the pull request's Cloudflare deployments
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
@@ -165,3 +167,77 @@ jobs:
               });
               core.info(`Marked deployment ${d.id} as inactive`);
             }
+
+      - name: Delete previews that closed pull requests left behind
+        # Extra tidying, so a problem here never fails the cleanup above. The next close continues.
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PROJECT: ${{ inputs.project }}
+          # Cloudflare allows 1200 API requests in 5 minutes per user, deploys and dashboard included.
+          MAX_DELETIONS: 300
+        with:
+          script: |
+            const { CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, PROJECT, MAX_DELETIONS } = process.env;
+            const baseUrl = `https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/pages/projects/${PROJECT}/deployments`;
+            const headers = { Authorization: `Bearer ${CLOUDFLARE_API_TOKEN}` };
+
+            // Pull request number => its deployments. Nothing is deleted before the list is complete.
+            const previews = new Map();
+            let others = 0;
+            for (let page = 1, pages = 1; page <= pages; page += 1) {
+              const res = await fetch(`${baseUrl}?page=${page}`, { headers });
+              if (!res.ok) {
+                core.warning(`Could not list deployments, page ${page}: ${res.status}. Nothing deleted.`);
+                return;
+              }
+              const data = await res.json();
+              for (const d of data.result) {
+                const match = /^pr-(\d+)$/.exec(d.deployment_trigger?.metadata?.branch ?? '');
+                if (d.environment !== 'preview' || !match) {
+                  others += 1;
+                  continue;
+                }
+                const number = Number(match[1]);
+                previews.set(number, [...(previews.get(number) ?? []), d.id]);
+              }
+              pages = data.result_info?.total_pages ?? 1;
+            }
+            core.info(`Left alone: ${others} deployment(s) that don't belong to a pull request`);
+
+            let deleted = 0;
+            for (const [number, ids] of [...previews].sort(([a], [b]) => a - b)) {
+              // Asked right before deleting, in case the pull request was just reopened.
+              let state;
+              try {
+                state = (await github.rest.pulls.get({ ...context.repo, pull_number: number })).data.state;
+              } catch (error) {
+                if (error.status !== 404) {
+                  core.warning(`Could not look up #${number}: ${error.message}. Stopping.`);
+                  return;
+                }
+              }
+              if (state !== 'closed') {
+                core.info(`#${number}: kept ${ids.length}, pull request is ${state ?? 'unknown'}`);
+                continue;
+              }
+              for (const id of ids) {
+                if (deleted >= Number(MAX_DELETIONS)) {
+                  core.info(`Stopping after ${deleted} deletions. The next close continues.`);
+                  return;
+                }
+                const res = await fetch(`${baseUrl}/${id}?force=true`, { method: 'DELETE', headers });
+                // 404: another run was faster.
+                if (!res.ok && res.status !== 404) {
+                  core.warning(`Could not delete ${id} of #${number}: ${res.status}. Stopping.`);
+                  return;
+                }
+                deleted += 1;
+              }
+              core.info(`#${number}: deleted ${ids.length}, pull request is closed`);
+            }
+            core.info(`Deleted ${deleted} deployment(s)`);
