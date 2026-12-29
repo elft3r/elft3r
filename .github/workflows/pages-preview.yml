@@ -178,7 +178,7 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           PROJECT: ${{ inputs.project }}
-          # Cloudflare allows 1200 requests in 5 minutes for the whole account, deploys included.
+          # Cloudflare allows 1200 API requests in 5 minutes per user, deploys and dashboard included.
           MAX_DELETIONS: 300
         with:
           script: |
