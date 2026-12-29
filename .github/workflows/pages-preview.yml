@@ -2,8 +2,9 @@
 # Shared preview, called by my repositories that show pull requests on Cloudflare Pages.
 # The caller builds the site without secrets and uploads it as the artifact "site". This workflow
 # only downloads the finished files, so no code from the repository runs next to the Cloudflare token.
-# Each pull request gets pr-<number>.<host>. When it closes, its deployments go away,
-# together with those that other closed pull requests left behind.
+# Each pull request gets pr-<number>.<host>. When it closes, its deployments go away on Cloudflare
+# and in GitHub's deployments list, together with those that other closed pull requests left behind.
+# Other GitHub environments, such as "github-pages", are never touched.
 # The caller must listen to "closed" too, call this workflow even though its build is skipped then,
 # and grant "pull-requests: write" and "deployments: write". The Cloudflare project must exist.
 # Dependabot pull requests need both secrets as Dependabot secrets. Forks get no preview.
@@ -23,6 +24,10 @@ on: # yamllint disable-line rule:truthy
         required: true
       list-folders:
         description: Also link each top-level folder that has an index.html
+        type: boolean
+        default: false
+      list-only:
+        description: Only log which GitHub deployments would be deleted (Cloudflare is still cleaned up)
         type: boolean
         default: false
     secrets:
@@ -106,10 +111,10 @@ jobs:
       github.event.action == 'closed'
       && github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     permissions:
-      deployments: write # marks the GitHub deployments as inactive
-      pull-requests: read # tells which other pull requests are closed
+      deployments: write # marks the GitHub deployments as inactive and deletes them
+      pull-requests: read # tells which other pull requests are open or closed
     steps:
       - name: Delete the pull request's Cloudflare deployments
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
@@ -146,29 +151,51 @@ jobs:
               else core.setFailed(`Could not delete deployment ${d.id}: ${res.status}`);
             }
 
-      - name: Mark the GitHub deployments as inactive
+      - name: Delete the pull request's GitHub deployments
         if: ${{ !cancelled() }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          LIST_ONLY: ${{ inputs.list-only }}
         with:
           script: |
+            const listOnly = process.env.LIST_ONLY === 'true';
+            const branch = context.payload.pull_request.head.ref;
+
             // wrangler records the branch name as "ref", so this finds the older commits too.
             const deployments = await github.paginate(github.rest.repos.listDeployments, {
               ...context.repo,
-              ref: context.payload.pull_request.head.ref,
+              ref: branch,
               environment: 'preview',
               per_page: 100,
             });
-            core.info(`Found ${deployments.length} GitHub deployment(s)`);
-            for (const d of deployments) {
-              await github.rest.repos.createDeploymentStatus({
-                ...context.repo,
-                deployment_id: d.id,
-                state: 'inactive',
-              });
-              core.info(`Marked deployment ${d.id} as inactive`);
+            core.info(`Found ${deployments.length} GitHub deployment(s) for ${branch}`);
+
+            // A failed lookup ends the step here, before anything is deleted.
+            const open = await github.paginate(github.rest.pulls.list, { ...context.repo, state: 'open', per_page: 100 });
+            const sharing = open.find(p => p.head.ref === branch);
+            if (sharing) {
+              core.info(`Kept all, #${sharing.number} is open on the same branch`);
+              return;
             }
 
-      - name: Delete previews that closed pull requests left behind
+            for (const d of deployments) {
+              if (listOnly) {
+                core.info(`Would delete deployment ${d.id}`);
+                continue;
+              }
+              const deployment = { ...context.repo, deployment_id: d.id };
+              try {
+                // GitHub refuses to delete an active deployment.
+                await github.rest.repos.createDeploymentStatus({ ...deployment, state: 'inactive' });
+                await github.rest.repos.deleteDeployment(deployment);
+                core.info(`Deleted deployment ${d.id}`);
+              } catch (error) {
+                // 404: another run was faster.
+                if (error.status !== 404) core.setFailed(`Could not delete deployment ${d.id}: ${error.message}`);
+              }
+            }
+
+      - name: Delete Cloudflare previews that closed pull requests left behind
         # Extra tidying, so a problem here never fails the cleanup above. The next close continues.
         if: ${{ !cancelled() }}
         continue-on-error: true
@@ -241,3 +268,81 @@ jobs:
               core.info(`#${number}: deleted ${ids.length}, pull request is closed`);
             }
             core.info(`Deleted ${deleted} deployment(s)`);
+
+      - name: Delete GitHub deployments that closed pull requests left behind
+        # Extra tidying as above: a problem here never fails the cleanup, and the next close continues.
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          LIST_ONLY: ${{ inputs.list-only }}
+          # GitHub allows about 80 requests that create content per minute and 500 per hour.
+          MAX_DELETIONS: 100
+        with:
+          script: |
+            const listOnly = process.env.LIST_ONLY === 'true';
+            const maxDeletions = Number(process.env.MAX_DELETIONS);
+
+            // One old deployment has its own environment, and a commit instead of a branch as "ref".
+            const isOldPreview = d => context.repo.repo === 'training' && d.environment === 'preview-pr-15';
+
+            // Nothing is deleted before both lists are complete. Deployments come first, so that a
+            // pull request opened in between can't have any in the list.
+            let deployments;
+            let open;
+            try {
+              deployments = await github.paginate(github.rest.repos.listDeployments, { ...context.repo, per_page: 100 });
+              open = await github.paginate(github.rest.pulls.list, { ...context.repo, state: 'open', per_page: 100 });
+            } catch (error) {
+              core.warning(`Could not list deployments or open pull requests: ${error.message}. Nothing deleted.`);
+              return;
+            }
+            const openBranches = new Set(open.map(p => p.head.ref));
+            const openNumbers = new Set(open.map(p => p.number));
+
+            const leftovers = [];
+            let others = 0;
+            let kept = 0;
+            for (const d of deployments) {
+              if (d.environment !== 'preview' && !isOldPreview(d)) {
+                others += 1;
+                continue;
+              }
+              // A commit as "ref" doesn't tell the branch, so such a preview is kept.
+              const keep = isOldPreview(d)
+                ? openNumbers.has(15)
+                : openBranches.has(d.ref) || /^[0-9a-f]{40}$/.test(d.ref);
+              if (keep) kept += 1;
+              else leftovers.push(d);
+            }
+            core.info(`Left alone: ${others} deployment(s) in other environments`);
+            core.info(`Kept ${kept} preview(s) whose branch has an open pull request or is unknown`);
+            core.info(`Found ${leftovers.length} preview(s) without an open pull request`);
+
+            let deleted = 0;
+            for (const d of leftovers.slice(0, maxDeletions)) {
+              const label = `${d.id} (${d.environment}, ${d.ref})`;
+              if (listOnly) {
+                core.info(`Would delete ${label}`);
+                continue;
+              }
+              const deployment = { ...context.repo, deployment_id: d.id };
+              try {
+                // GitHub refuses to delete an active deployment.
+                await github.rest.repos.createDeploymentStatus({ ...deployment, state: 'inactive' });
+                await github.rest.repos.deleteDeployment(deployment);
+              } catch (error) {
+                // 404: another run was faster.
+                if (error.status !== 404) {
+                  core.warning(`Could not delete ${label}: ${error.message}. Stopping after ${deleted} deletions.`);
+                  return;
+                }
+              }
+              deleted += 1;
+              core.info(`Deleted ${label}`);
+              // Stays below the limit per minute.
+              await new Promise(resolve => setTimeout(resolve, 1000));
+            }
+            core.info(`Deleted ${deleted} deployment(s)`);
+            if (leftovers.length > maxDeletions) core.info(`Stopped at ${maxDeletions}. The next close continues.`);
