@@ -1,0 +1,187 @@
+---
+# Shared preview, called by my repositories that show pull requests on Cloudflare Pages.
+# The caller builds the site without secrets and uploads it as the artifact "site". This workflow
+# only downloads the finished files, so no code from the repository runs next to the Cloudflare token.
+# - Each pull request gets pr-<number>.<host>. The same site also goes to the branch "preview",
+#   which backs the fixed address: the pull request deployed last wins.
+# - When the pull request closes, its own deployments go away. The branch "preview" stays, or the
+#   fixed address would break.
+# The caller must listen to "closed" too, call this workflow even though its build is skipped then,
+# and grant "pull-requests: write" and "deployments: write". The Cloudflare project must exist.
+# Dependabot pull requests need both secrets as Dependabot secrets. Forks get no preview.
+# Callers use @main: a change here reaches all of them at once.
+name: Pages preview
+
+on: # yamllint disable-line rule:truthy
+  workflow_call:
+    inputs:
+      project:
+        description: Name of the Cloudflare Pages project
+        type: string
+        required: true
+      host:
+        description: The project's pages.dev host, which can have a suffix (name-abc.pages.dev)
+        type: string
+        required: true
+      fixed-url:
+        description: Fixed preview address, backed by the branch "preview"
+        type: string
+        required: true
+      list-folders:
+        description: Also link each top-level folder that has an index.html
+        type: boolean
+        default: false
+    secrets:
+      CLOUDFLARE_API_TOKEN:
+        required: true
+      CLOUDFLARE_ACCOUNT_ID:
+        required: true
+
+# Nothing by default; each job asks only for what it needs.
+permissions: {}
+
+jobs:
+  deploy:
+    # Not for forks, which get no secrets.
+    if: >-
+      github.event.action != 'closed'
+      && github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      pull-requests: write # preview comment
+      deployments: write # wrangler records a GitHub deployment
+    steps:
+      - name: Download site
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: site
+          path: site
+
+      - name: Deploy the pull request
+        id: deploy
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          gitHubToken: ${{ github.token }}
+          command: pages deploy site --project-name=${{ inputs.project }} --branch=pr-${{ github.event.pull_request.number }}
+
+      - name: Deploy to the fixed address
+        # No gitHubToken here: it would add a second entry under "Deployments".
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy site --project-name=${{ inputs.project }} --branch=preview
+
+      - name: Comment the links on the pull request
+        # Also when only the fixed address failed: the other links work then.
+        if: ${{ !cancelled() && steps.deploy.outcome == 'success' }}
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          LATEST_URL: https://pr-${{ github.event.pull_request.number }}.${{ inputs.host }}
+          COMMIT_URL: ${{ steps.deploy.outputs.deployment-url }}
+          FIXED_URL: ${{ inputs.fixed-url }}
+          LIST_FOLDERS: ${{ inputs.list-folders }}
+        with:
+          script: |
+            const fs = require('fs');
+            const { LATEST_URL, COMMIT_URL, FIXED_URL, LIST_FOLDERS } = process.env;
+            const marker = '### Preview Deployment';
+            const sha = context.payload.pull_request.head.sha.substring(0, 7);
+
+            const lines = [
+              marker,
+              '',
+              `- Latest: ${LATEST_URL}`,
+              `- This commit (\`${sha}\`): ${COMMIT_URL}`,
+              `- Fixed address: ${FIXED_URL} (shows the pull request that was deployed last, maybe not this one)`,
+              '',
+            ];
+            if (LIST_FOLDERS === 'true') {
+              const folders = fs.readdirSync('site', { withFileTypes: true })
+                .filter(d => d.isDirectory() && fs.existsSync(`site/${d.name}/index.html`))
+                .map(d => d.name)
+                .sort();
+              lines.push('Pages (latest):', '', ...folders.map(f => `- ${f}: ${LATEST_URL}/${f}/`), '');
+            }
+            lines.push(`> Last updated: ${new Date().toUTCString()}`);
+            const body = lines.join('\n');
+
+            // One comment per pull request, updated in place.
+            const issue = { ...context.repo, issue_number: context.issue.number };
+            const comments = await github.paginate(github.rest.issues.listComments, { ...issue, per_page: 100 });
+            const existing = comments.find(c => c.user?.type === 'Bot' && c.body?.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ ...context.repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ ...issue, body });
+            }
+
+  cleanup:
+    if: >-
+      github.event.action == 'closed'
+      && github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      deployments: write # marks the GitHub deployments as inactive
+    steps:
+      - name: Delete the pull request's Cloudflare deployments
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PROJECT: ${{ inputs.project }}
+          # Only this exact branch is deleted, never "preview".
+          BRANCH: pr-${{ github.event.pull_request.number }}
+        with:
+          script: |
+            const { CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, PROJECT, BRANCH } = process.env;
+            const baseUrl = `https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/pages/projects/${PROJECT}/deployments`;
+            const headers = { Authorization: `Bearer ${CLOUDFLARE_API_TOKEN}` };
+
+            // This API has no per_page. Read all pages before deleting, because deleting shifts them.
+            const deployments = [];
+            for (let page = 1, pages = 1; page <= pages; page += 1) {
+              const res = await fetch(`${baseUrl}?page=${page}`, { headers });
+              if (!res.ok) {
+                core.setFailed(`Could not list deployments, page ${page}: ${res.status}`);
+                break;
+              }
+              const data = await res.json();
+              deployments.push(...(data.result ?? []));
+              pages = data.result_info?.total_pages ?? 1;
+            }
+
+            const own = deployments.filter(d => d.deployment_trigger?.metadata?.branch === BRANCH);
+            core.info(`Found ${own.length} deployment(s) for ${BRANCH}`);
+            for (const d of own) {
+              // "force" is needed for the deployment that has the pr-<number> address.
+              const res = await fetch(`${baseUrl}/${d.id}?force=true`, { method: 'DELETE', headers });
+              if (res.ok) core.info(`Deleted deployment ${d.id}`);
+              else core.setFailed(`Could not delete deployment ${d.id}: ${res.status}`);
+            }
+
+      - name: Mark the GitHub deployments as inactive
+        if: ${{ !cancelled() }}
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            // wrangler records the branch name as "ref", so this finds the older commits too.
+            const deployments = await github.paginate(github.rest.repos.listDeployments, {
+              ...context.repo,
+              ref: context.payload.pull_request.head.ref,
+              environment: 'preview',
+              per_page: 100,
+            });
+            core.info(`Found ${deployments.length} GitHub deployment(s)`);
+            for (const d of deployments) {
+              await github.rest.repos.createDeploymentStatus({
+                ...context.repo,
+                deployment_id: d.id,
+                state: 'inactive',
+              });
+              core.info(`Marked deployment ${d.id} as inactive`);
+            }

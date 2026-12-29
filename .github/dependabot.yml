@@ -1,0 +1,19 @@
+---
+# Weekly updates for the GitHub Actions in the shared workflows. Merging stays manual: callers
+# use @main, so a merged update reaches all of them at once.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    # Wait a week after a release, so a compromised or broken version is caught first.
+    # Security updates don't wait.
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: "ci"
+    groups:
+      actions-minor-patch:
+        patterns: ["*"]
+        update-types: [minor, patch]
