@@ -20,11 +20,6 @@ on: # yamllint disable-line rule:truthy
         description: The project's pages.dev host, which can have a suffix (name-abc.pages.dev)
         type: string
         required: true
-      fixed-url:
-        # Temporary: callers still pass it, and an unknown input would fail their whole workflow.
-        description: No longer used
-        type: string
-        required: false
       list-folders:
         description: Also link each top-level folder that has an index.html
         type: boolean
@@ -140,17 +135,13 @@ jobs:
               pages = data.result_info?.total_pages ?? 1;
             }
 
-            // Temporary: "preview" clears what the former fixed address left behind.
-            for (const branch of [BRANCH, 'preview']) {
-              const own = deployments.filter(d =>
-                d.environment === 'preview' && d.deployment_trigger?.metadata?.branch === branch);
-              core.info(`Found ${own.length} deployment(s) for ${branch}`);
-              for (const d of own) {
-                // "force" is needed for the deployment that has the pr-<number> address.
-                const res = await fetch(`${baseUrl}/${d.id}?force=true`, { method: 'DELETE', headers });
-                if (res.ok) core.info(`Deleted deployment ${d.id}`);
-                else core.setFailed(`Could not delete deployment ${d.id}: ${res.status}`);
-              }
+            const own = deployments.filter(d => d.deployment_trigger?.metadata?.branch === BRANCH);
+            core.info(`Found ${own.length} deployment(s) for ${BRANCH}`);
+            for (const d of own) {
+              // "force" is needed for the deployment that has the pr-<number> address.
+              const res = await fetch(`${baseUrl}/${d.id}?force=true`, { method: 'DELETE', headers });
+              if (res.ok) core.info(`Deleted deployment ${d.id}`);
+              else core.setFailed(`Could not delete deployment ${d.id}: ${res.status}`);
             }
 
       - name: Mark the GitHub deployments as inactive
